@@ -18,12 +18,10 @@ permissions:
 
 jobs:
   build-and-deploy:
-    uses: nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@22a5e1a8a2a905e7bf626114d6b4cc37358a0737 # ratchet:nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@main
+    uses: nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@main # ratchet:exclude
     secrets:
       NAIS_IO_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.NAIS_IO_WORKLOAD_IDENTITY_PROVIDER }}
     with:
-      # test-race in both lanes: concurrency regressions arrive in pull
-      # requests, and the guards for them are only reliable under -race.
       mise-tasks: '["tidy-check", "fmt-check", "generate-check", "lint", "vet", "check", "test-race"]'
       builds-docker: true
       builds-chart: true
