@@ -224,7 +224,7 @@ func validateDefaultReleaseChannel(ctx context.Context, config *config.Config, r
 	_, err := repo.Get(ctx, config.Unleash.DefaultReleaseChannel)
 	if err != nil {
 		// Warn rather than fatal: A missing channel heals itself once the channel object is applied.
-		logger.Warnf("default release channel %q not found: %w; instances using the default will not resolve until it exists", config.Unleash.DefaultReleaseChannel, err)
+		logger.Warnf("default release channel %q not found: %v; instances using the default will not resolve until it exists", config.Unleash.DefaultReleaseChannel, err)
 		return
 	}
 
