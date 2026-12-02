@@ -14,10 +14,6 @@ go = "1.26.11"
 "go:github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen" = "2.7.0"
 "go:github.com/sethvargo/ratchet" = "0.12.0"
 
-[tasks.version]
-description = "Generate version tag"
-run = "echo $(date +'%Y%m%d')-$(git rev-parse --short HEAD)"
-
 [tasks.fmt]
 description = "Format Go code"
 run = "gofumpt -w ."
