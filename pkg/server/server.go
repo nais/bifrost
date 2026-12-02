@@ -214,21 +214,21 @@ func setupRouter(config *config.Config, logger *logrus.Logger, v1Service *unleas
 }
 
 // validateDefaultReleaseChannel checks if the configured default release channel exists in Kubernetes.
-// If no default channel is configured, it returns nil (no validation needed).
-// If a default is configured but not found, it returns an error to prevent server startup.
-// This ensures instances can't be created with a non-existent default channel.
-func validateDefaultReleaseChannel(ctx context.Context, config *config.Config, repo releasechannel.Repository, logger *logrus.Logger) error {
+// If no default channel is configured, we just log it as an warning.
+// There is a circular dependency with the ReleaseChannel CRD in clean clusters.
+func validateDefaultReleaseChannel(ctx context.Context, config *config.Config, repo releasechannel.Repository, logger *logrus.Logger) {
 	if config.Unleash.DefaultReleaseChannel == "" {
-		return nil
+		return
 	}
 
 	_, err := repo.Get(ctx, config.Unleash.DefaultReleaseChannel)
 	if err != nil {
-		return fmt.Errorf("default release channel %q not found: %w", config.Unleash.DefaultReleaseChannel, err)
+		// Warn rather than fatal: A missing channel heals itself once the channel object is applied.
+		logger.Warnf("default release channel %q not found: %w; instances using the default will not resolve until it exists", config.Unleash.DefaultReleaseChannel, err)
+		return
 	}
 
 	logger.Infof("Validated default release channel: %s", config.Unleash.DefaultReleaseChannel)
-	return nil
 }
 
 func Run(config *config.Config) {
@@ -263,12 +263,10 @@ func Run(config *config.Config) {
 	// Create release channel repository
 	releaseChannelRepo := kubernetes.NewReleaseChannelRepository(kubeClient, config.Unleash.InstanceNamespace)
 
-	// Validate default release channel if configured
 	validateCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := validateDefaultReleaseChannel(validateCtx, config, releaseChannelRepo, logger); err != nil {
-		logger.Fatal(err)
-	}
+
+	validateDefaultReleaseChannel(validateCtx, config, releaseChannelRepo, logger)
 
 	// Start migration reconcilers in background if enabled
 	var migrationCancel context.CancelFunc
