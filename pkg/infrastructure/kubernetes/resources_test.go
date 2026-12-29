@@ -312,3 +312,32 @@ func TestProfileUpdateRefusesMalformedRecordedIntentWithoutWrites(t *testing.T) 
 		assert.Equal(t, before, after)
 	}
 }
+
+func TestUpdateRepairsOutOfRangeLiveValuesWithoutRecordedIntent(t *testing.T) {
+	ctx := context.Background()
+	for name, bad := range map[string]corev1.EnvVar{
+		"pool size": {Name: "DATABASE_POOL_MAX", Value: "20"},
+		"log level": {Name: "LOG_LEVEL", Value: "trace"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testIntentConfig()
+			want := BuildUnleashCRD(repoTestConfig(), cfg)
+			live := want.DeepCopy()
+			delete(live.Annotations, AnnotationDesiredState)
+			for i := range live.Spec.ExtraEnvVars {
+				if live.Spec.ExtraEnvVars[i].Name == bad.Name {
+					live.Spec.ExtraEnvVars[i] = bad
+				}
+			}
+			require.Contains(t, live.Spec.ExtraEnvVars, bad)
+			policy := &fqdn.FQDNNetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: live.Name + "-fqdn", Namespace: live.Namespace}}
+			c := fake.NewClientBuilder().WithScheme(repoTestScheme(t)).WithObjects(live, policy).Build()
+			repo := NewUnleashRepository(c, repoTestConfig(), logrus.New())
+			require.NoError(t, repo.Update(ctx, cfg, unleash.UpdateOptions{}))
+			after, err := repo.GetCRD(ctx, live.Name)
+			require.NoError(t, err)
+			assert.Equal(t, want.Spec.ExtraEnvVars, after.Spec.ExtraEnvVars)
+			assert.Equal(t, want.Annotations[AnnotationDesiredState], after.Annotations[AnnotationDesiredState])
+		})
+	}
+}

@@ -135,6 +135,18 @@ func TestProfileReconcileFailsClosedWithoutUsableIntent(t *testing.T) {
 	}
 }
 
+func TestReconcileRestoresEmptiedFederationNonceFromIntent(t *testing.T) {
+	live := renderManaged(t, "team-a")
+	recorded := live.Spec.Federation.SecretNonce
+	require.NotEmpty(t, recorded)
+	live.Spec.Federation.SecretNonce = ""
+	c := newFakeClient(t, &live)
+	require.NoError(t, reconcileOnce(newReconciler(c), &live))
+	after := &unleashv1.Unleash{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(&live), after))
+	assert.Equal(t, recorded, after.Spec.Federation.SecretNonce)
+}
+
 func TestLegacyAdoptionKeepsResourceOwnershipLive(t *testing.T) {
 	live := legacyInstance(t, "team-a")
 	live.Spec.Size = 4

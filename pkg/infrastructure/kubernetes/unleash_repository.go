@@ -206,7 +206,9 @@ func (r *UnleashRepository) Update(ctx context.Context, cfg *unleash.Config, opt
 	if cfg.ResourceProfile != "" && unleashOld.GetAnnotations()[AnnotationDesiredState] == "" {
 		return fmt.Errorf("resource profile selection requires recorded desired-state intent")
 	}
-	previous, err := LoadConfigFromCRD(unleashOld).Build()
+	// Without recorded intent the requested config is the only intent there is.
+	// Live values may be out of range; this write is what repairs them.
+	previous := cfg
 	if raw := unleashOld.GetAnnotations()[AnnotationDesiredState]; raw != "" {
 		previous, err = UnmarshalIntent(raw)
 		if err == nil {
@@ -757,7 +759,10 @@ func BuildUnleashCRD(c *config.Config, cfg *unleash.Config) unleashv1.Unleash {
 // BuildUnleashUpdateCRD preserves live credentials without adopting them into intent.
 func BuildUnleashUpdateCRD(c *config.Config, cfg *unleash.Config, live *unleashv1.Unleash) unleashv1.Unleash {
 	render := *cfg
-	render.FederationNonce = live.Spec.Federation.SecretNonce
+	// An emptied live nonce is drift, so the recorded one is rendered back.
+	if nonce := live.Spec.Federation.SecretNonce; nonce != "" {
+		render.FederationNonce = nonce
+	}
 	server := buildUnleashCRD(c, &render)
 	stampManagedMetadata(&server, cfg)
 	return server
