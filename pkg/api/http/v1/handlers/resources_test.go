@@ -64,6 +64,9 @@ func TestProfileAPIWritesAndValidation(t *testing.T) {
 			live.Spec.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
 			live.Spec.Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
 			live.Spec.ExtraContainers[0].Args = []string{"tuned-proxy"}
+			// A key this build does not know must not block writes; a rewrite drops it.
+			raw := live.Annotations[kubernetes.AnnotationDesiredState]
+			live.Annotations[kubernetes.AnnotationDesiredState] = strings.Replace(raw, "{", `{"retired":true,`, 1)
 			scheme := runtime.NewScheme()
 			require.NoError(t, unleashv1.AddToScheme(scheme))
 			require.NoError(t, fqdn.AddToScheme(scheme))
@@ -96,6 +99,7 @@ func TestProfileAPIWritesAndValidation(t *testing.T) {
 			intent, err := kubernetes.UnmarshalIntent(after.Annotations[kubernetes.AnnotationDesiredState])
 			require.NoError(t, err)
 			assert.Equal(t, tc.profile, intent.ResourceProfile)
+			assert.NotContains(t, after.Annotations[kubernetes.AnnotationDesiredState], "retired")
 		})
 	}
 }

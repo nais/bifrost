@@ -70,11 +70,12 @@ func MarshalIntent(cfg *unleash.Config) (string, error) {
 // a partially zero-filled config onto a running instance, and #581's validation
 // only catches the degenerate cases — a config zero-filled in one field still
 // validates and would be applied verbatim.
+//
+// Unknown keys are ignored, and dropped when the intent is next rewritten. A
+// field that changes meaning needs a new schema version, which is refused here.
 func UnmarshalIntent(s string) (*unleash.Config, error) {
 	envelope := intentEnvelope{}
-	decoder := json.NewDecoder(strings.NewReader(s))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
+	if err := json.Unmarshal([]byte(s), &envelope); err != nil {
 		return nil, err
 	}
 

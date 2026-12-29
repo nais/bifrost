@@ -156,8 +156,9 @@ func (r *UnleashRepository) Create(ctx context.Context, cfg *unleash.Config) err
 	if cfg.ResourceProfile != "" && !r.config.Unleash.ResourceProfilesEnabled {
 		return fmt.Errorf("resource profile selection is disabled")
 	}
-	// New instances acquire ownership; only existing absent selections inherit.
-	if cfg.ResourceProfile == "" {
+	// With the feature on, new instances acquire ownership. With it off, record no
+	// profile: the intent then stays schema 1, which older builds can still read.
+	if cfg.ResourceProfile == "" && r.config.Unleash.ResourceProfilesEnabled {
 		copy := *cfg
 		copy.ResourceProfile = "small"
 		cfg = &copy

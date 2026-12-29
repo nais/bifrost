@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/nais/bifrost/pkg/domain/unleash"
@@ -222,7 +223,7 @@ func TestIntentProfileCompatibilityAndBytes(t *testing.T) {
 		ApplyManagedMetadata(live, &rendered)
 		assert.Equal(t, raw, live.Annotations[AnnotationDesiredState])
 	}
-	for _, raw := range []string{`null`, `{`, `{"schemaVersion":null}`, `{"schemaVersion":99}`, `{"schemaVersion":2,"ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":"medium","ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":""}`, `{"schemaVersion":2,"ResourceProfile":"huge"}`, `{"schemaVersion":1,"ResourceProfile":"small"}`, `{"schemaVersion":2,"resourceprofile":"small"}`, `{"SchemaVersion":2}`, `{"schemaVersion":2,"unknown":true}`} {
+	for _, raw := range []string{`null`, `{`, `{"schemaVersion":null}`, `{"schemaVersion":99}`, `{"schemaVersion":2,"ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":"medium","ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":""}`, `{"schemaVersion":2,"ResourceProfile":"huge"}`, `{"schemaVersion":1,"ResourceProfile":"small"}`, `{"schemaVersion":2,"resourceprofile":"small"}`, `{"SchemaVersion":2}`, `{"schemaVersion":3,"unknown":true}`} {
 		_, err := UnmarshalIntent(raw)
 		require.Error(t, err, raw)
 	}
@@ -246,11 +247,85 @@ func TestDisabledAndInvalidProfileSelectionMakesNoWrite(t *testing.T) {
 	}
 }
 
-func TestCreatePersistsExplicitProfileIncludingDefault(t *testing.T) {
+// readIntentBeforeProfiles is the desired-state reader and writer released
+// before resource profiles, frozen here: a rollback runs this code. It returns
+// what that build would write back.
+func readIntentBeforeProfiles(t *testing.T, raw string) string {
+	t.Helper()
+	var intent struct {
+		SchemaVersion             int    `json:"schemaVersion"`
+		Name                      string `json:"Name"`
+		CustomVersion             string `json:"CustomVersion"`
+		ReleaseChannelName        string `json:"ReleaseChannelName"`
+		EnableFederation          bool   `json:"EnableFederation"`
+		FederationNonce           string `json:"FederationNonce"`
+		AllowedTeams              string `json:"AllowedTeams"`
+		AllowedNamespaces         string `json:"AllowedNamespaces"`
+		AllowedClusters           string `json:"AllowedClusters"`
+		LogLevel                  string `json:"LogLevel"`
+		DatabasePoolMax           int    `json:"DatabasePoolMax"`
+		DatabasePoolIdleTimeoutMs int    `json:"DatabasePoolIdleTimeoutMs"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &intent))
+	require.Equal(t, 1, intent.SchemaVersion, "older builds refuse every other version")
+	rewritten, err := json.Marshal(intent)
+	require.NoError(t, err)
+	return string(rewritten)
+}
+
+func TestDisabledProfilesKeepIntentReadableByOlderBuilds(t *testing.T) {
+	ctx := context.Background()
+	settings := repoTestConfig()
+	client := fake.NewClientBuilder().WithScheme(repoTestScheme(t)).Build()
+	repo := NewUnleashRepository(client, settings, logrus.New())
+	cfg := testIntentConfig()
+
+	require.NoError(t, repo.Create(ctx, cfg))
+	created, err := repo.GetCRD(ctx, cfg.Name)
+	require.NoError(t, err)
+	raw := created.Annotations[AnnotationDesiredState]
+	assert.Equal(t, readIntentBeforeProfiles(t, raw), raw)
+	assert.Equal(t, unleash.ProfileResources("small"), created.Spec.Resources)
+
+	cfg.LogLevel = "debug"
+	require.NoError(t, repo.Update(ctx, cfg, unleash.UpdateOptions{}))
+	updated, err := repo.GetCRD(ctx, cfg.Name)
+	require.NoError(t, err)
+	raw = updated.Annotations[AnnotationDesiredState]
+	assert.Equal(t, readIntentBeforeProfiles(t, raw), raw)
+	assert.Contains(t, raw, `"LogLevel":"debug"`)
+
+	// Enabling the feature later must treat the instance as legacy.
+	updated.Spec.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	require.NoError(t, client.Update(ctx, updated))
+	settings.Unleash.ResourceProfilesEnabled = true
+	cfg.LogLevel = "warn"
+	require.NoError(t, repo.Update(ctx, cfg, unleash.UpdateOptions{}))
+	enabled, err := repo.GetCRD(ctx, cfg.Name)
+	require.NoError(t, err)
+	assert.Equal(t, updated.Spec.Resources, enabled.Spec.Resources, "live tuning must survive")
+	intent, err := UnmarshalIntent(enabled.Annotations[AnnotationDesiredState])
+	require.NoError(t, err)
+	assert.Empty(t, intent.ResourceProfile)
+}
+
+func TestUnmarshalIntentIgnoresUnknownKeys(t *testing.T) {
+	for _, profile := range []string{"", "medium"} {
+		cfg := testIntentConfig()
+		cfg.ResourceProfile = profile
+		raw, err := MarshalIntent(cfg)
+		require.NoError(t, err)
+		parsed, err := UnmarshalIntent(strings.Replace(raw, "{", `{"retired":{"a":1},`, 1))
+		require.NoError(t, err)
+		assert.Equal(t, cfg, parsed)
+	}
+}
+
+func TestEnabledCreatePersistsExplicitProfileIncludingDefault(t *testing.T) {
 	for _, profile := range []string{"", "small", "medium", "large"} {
 		client := fake.NewClientBuilder().WithScheme(repoTestScheme(t)).Build()
 		settings := repoTestConfig()
-		settings.Unleash.ResourceProfilesEnabled = profile != ""
+		settings.Unleash.ResourceProfilesEnabled = true
 		repo := NewUnleashRepository(client, settings, logrus.New())
 		cfg := testIntentConfig()
 		cfg.ResourceProfile = profile

@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/nais/bifrost/pkg/infrastructure/kubernetes"
@@ -47,6 +48,7 @@ func TestProfileReconcileOwnershipAndDisable(t *testing.T) {
 				after := &unleashv1.Unleash{}
 				require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(&live), after))
 				assert.Equal(t, storedWant.Spec, after.Spec, "unrelated drift still converges while tuning survives")
+				assert.Equal(t, live.Annotations, after.Annotations, "reconcile must neither add nor drop a recorded profile")
 				assert.Equal(t, r.config.CloudConnectorProxy, after.Spec.ExtraContainers[0].Image, "configured proxy upgrade must reach the controller spec")
 				assert.Equal(t, live.Spec.ExtraContainers[0].Resources, after.Spec.ExtraContainers[0].Resources)
 				assert.NotEqual(t, live.Spec.ExtraContainers[0].Args, after.Spec.ExtraContainers[0].Args)
@@ -91,6 +93,18 @@ func TestProfileIntroductionDoesNotWriteLegacyAnnotations(t *testing.T) {
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(&live), after))
 		assert.Equal(t, before, after, "inheritance must not write spec or annotation bytes")
 	}
+}
+
+func TestReconcileConvergesInstanceWithUnknownIntentKey(t *testing.T) {
+	desired := renderManaged(t, "team-a")
+	live := desired.DeepCopy()
+	raw := live.Annotations[kubernetes.AnnotationDesiredState]
+	live.Annotations[kubernetes.AnnotationDesiredState] = strings.Replace(raw, "{", `{"retired":true,`, 1)
+	live.Spec.ApiIngress.Class = "drifted"
+	c := newFakeClient(t, live)
+	require.NoError(t, reconcileOnce(newReconciler(c), live))
+	after := get(t, c, live.Namespace, live.Name)
+	assert.Equal(t, desired.Spec.ApiIngress.Class, after.Spec.ApiIngress.Class)
 }
 
 func TestIncompatibleProfileLimitReconcileFailsClosed(t *testing.T) {
