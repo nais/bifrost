@@ -18,12 +18,10 @@ permissions:
 
 jobs:
   build-and-deploy:
-    uses: nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@22a5e1a8a2a905e7bf626114d6b4cc37358a0737 # ratchet:nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@main
+    uses: nais/actions/.github/workflows/mise-build-deploy-fasit.yaml@main # ratchet:exclude
     secrets:
       NAIS_IO_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.NAIS_IO_WORKLOAD_IDENTITY_PROVIDER }}
     with:
-      # test-race in both lanes: concurrency regressions arrive in pull
-      # requests, and the guards for them are only reliable under -race.
       mise-tasks: '["tidy-check", "fmt-check", "generate-check", "lint", "vet", "check", "test-race"]'
       builds-docker: true
       builds-chart: true
@@ -37,15 +35,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: nais/fasit-deploy@53e433b1bdd08fc622e03a78584c0832c9083bd3 # ratchet:nais/fasit-deploy@v4.1.1
+      - uses: nais/fasit-deploy@80eadb41b3fa0489493693c5876737c67610cd5d # ratchet:nais/fasit-deploy@v4.2.0
         with:
           chart: oci://europe-north1-docker.pkg.dev/nais-io/nais/charts/${{ needs.build-and-deploy.outputs.name }}
           version: ${{ needs.build-and-deploy.outputs.version }}
           targets: |
             [
               { "target": { "kind": "management", "tenant": "ci-nais" }, "wait": true },
-              { "target": { "kind": "management", "tenant": "dev-nais" } },
-              { "target": { "kind": "management", "tenant": "atil" } },
-              { "target": { "kind": "management", "tenant": "nav" } }
-            
+              { "target": { "kind": "management" } }            
             ]
