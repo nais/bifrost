@@ -150,6 +150,19 @@ func (r *UnleashRepository) Get(ctx context.Context, name string) (*unleash.Inst
 
 // Create creates a new Unleash instance
 func (r *UnleashRepository) Create(ctx context.Context, cfg *unleash.Config) error {
+	if cfg.ResourceProfile != "" && !unleash.ValidResourceProfile(cfg.ResourceProfile) {
+		return fmt.Errorf("invalid resource profile")
+	}
+	if cfg.ResourceProfile != "" && !r.config.Unleash.ResourceProfilesEnabled {
+		return fmt.Errorf("resource profile selection is disabled")
+	}
+	// With the feature on, new instances acquire ownership. With it off, record no
+	// profile: the intent then stays schema 1, which older builds can still read.
+	if cfg.ResourceProfile == "" && r.config.Unleash.ResourceProfilesEnabled {
+		copy := *cfg
+		copy.ResourceProfile = "small"
+		cfg = &copy
+	}
 	// Create FQDN network policy
 	netpolCreated, err := r.createFQDNNetworkPolicy(ctx, cfg.Name)
 	if err != nil {
@@ -191,6 +204,37 @@ func (r *UnleashRepository) Update(ctx context.Context, cfg *unleash.Config, opt
 	if err != nil {
 		return err
 	}
+	if cfg.ResourceProfile != "" && unleashOld.GetAnnotations()[AnnotationDesiredState] == "" {
+		return fmt.Errorf("resource profile selection requires recorded desired-state intent")
+	}
+	// Without recorded intent the requested config is the only intent there is.
+	// Live values may be out of range; this write is what repairs them.
+	previous := cfg
+	if raw := unleashOld.GetAnnotations()[AnnotationDesiredState]; raw != "" {
+		previous, err = UnmarshalIntent(raw)
+		if err == nil {
+			err = previous.Validate()
+		}
+		if err == nil && previous.Name != cfg.Name {
+			err = fmt.Errorf("desired-state name does not match instance")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("cannot update unreadable intent: %w", err)
+	}
+	merged := *cfg
+	// API readback is not a request to adopt live credentials into recorded intent.
+	merged.FederationNonce = previous.FederationNonce
+	if merged.ResourceProfile == "" {
+		merged.ResourceProfile = previous.ResourceProfile
+	}
+	cfg = &merged
+	if cfg.ResourceProfile != "" && !unleash.ValidResourceProfile(cfg.ResourceProfile) {
+		return fmt.Errorf("invalid resource profile")
+	}
+	if !r.config.Unleash.ResourceProfilesEnabled && cfg.ResourceProfile != previous.ResourceProfile {
+		return fmt.Errorf("resource profile selection is disabled")
+	}
 
 	// Determine old and new version sources for logging
 	oldVersionSource := "default"
@@ -207,13 +251,26 @@ func (r *UnleashRepository) Update(ctx context.Context, cfg *unleash.Config, opt
 		newVersionSource = "releaseChannel"
 	}
 
-	// Update FQDN network policy
-	if err := r.updateFQDNNetworkPolicy(ctx, cfg.Name); err != nil {
-		return err
+	if opts.ProfileOnly && (cfg.ResourceProfile == "" || !profileOnlyChange(previous, cfg)) {
+		return fmt.Errorf("profile-only update must not change other desired-state fields")
 	}
 
-	// Build new CRD
-	unleashNew := BuildUnleashCRD(r.config, cfg)
+	var unleashNew unleashv1.Unleash
+	if opts.ProfileOnly {
+		// Profile selection must not re-render unrelated live tuning.
+		unleashNew = *unleashOld.DeepCopy()
+		stampManagedMetadata(&unleashNew, cfg)
+	} else {
+		unleashNew = BuildUnleashUpdateCRD(r.config, cfg, unleashOld)
+	}
+	if err := MergeResourceOwnership(unleashOld, &unleashNew, cfg.ResourceProfile, r.config.Unleash.ResourceProfilesEnabled); err != nil {
+		return err
+	}
+	if !opts.ProfileOnly {
+		if err := r.updateFQDNNetworkPolicy(ctx, cfg.Name); err != nil {
+			return err
+		}
+	}
 
 	// Keep the live object's metadata and lay bifrost's own fields back on top.
 	// The render only ever fills in name, namespace and bifrost's two managed
@@ -235,7 +292,16 @@ func (r *UnleashRepository) Update(ctx context.Context, cfg *unleash.Config, opt
 	}
 
 	// Update CRD
-	if err := r.kubeClient.Update(ctx, &unleashNew); err != nil {
+	if opts.ProfileOnly {
+		// A full update omits live zero values such as size 0, and the CRD
+		// defaults then replace them. A patch sends only what changed.
+		base := unleashOld.DeepCopy()
+		base.ResourceVersion = unleashNew.ResourceVersion
+		err = r.kubeClient.Patch(ctx, &unleashNew, ctrl.MergeFromWithOptions(base, ctrl.MergeFromWithOptimisticLock{}))
+	} else {
+		err = r.kubeClient.Update(ctx, &unleashNew)
+	}
+	if err != nil {
 		r.logger.WithContext(ctx).WithError(err).WithField("instance", cfg.Name).Error("Failed to update Unleash CRD")
 		return fmt.Errorf("failed to update unleash instance: %w", err)
 	}
@@ -378,6 +444,10 @@ func (r *UnleashRepository) crdToInstance(crd *unleashv1.Unleash) *unleash.Insta
 		AllowedTeams:      getEnvVar(crd, "TEAMS_ALLOWED_TEAMS", ""),
 		AllowedNamespaces: utils.JoinNoEmpty(crd.Spec.Federation.Namespaces, ","),
 		AllowedClusters:   utils.JoinNoEmpty(crd.Spec.Federation.Clusters, ","),
+	}
+	instance.Resources = *crd.Spec.Resources.DeepCopy()
+	if intent, err := UnmarshalIntent(crd.GetAnnotations()[AnnotationDesiredState]); err == nil {
+		instance.ResourceProfile = intent.ResourceProfile
 	}
 
 	// Extract version source
@@ -686,11 +756,6 @@ func getEnvVar(crd *unleashv1.Unleash, name, defaultValue string) string {
 
 // BuildUnleashCRD creates an Unleash CRD from domain config
 func BuildUnleashCRD(c *config.Config, cfg *unleash.Config) unleashv1.Unleash {
-	cloudSqlProto := corev1.ProtocolTCP
-	cloudSqlPort := intstr.FromInt(3307)
-	grpcProto := corev1.ProtocolTCP
-	grpcPort := intstr.FromInt(3001)
-
 	// Mint a nonce on first create and write it back to cfg, not just into the
 	// spec. stampManagedMetadata records cfg as the desired-state annotation, so
 	// keeping the minted value local would store an intent that disagrees with
@@ -698,14 +763,32 @@ func BuildUnleashCRD(c *config.Config, cfg *unleash.Config) unleashv1.Unleash {
 	if cfg.FederationNonce == "" {
 		cfg.FederationNonce = utils.RandomString(8)
 	}
+	return buildUnleashCRD(c, cfg)
+}
+
+// BuildUnleashUpdateCRD preserves live credentials without adopting them into intent.
+func BuildUnleashUpdateCRD(c *config.Config, cfg *unleash.Config, live *unleashv1.Unleash) unleashv1.Unleash {
+	render := *cfg
+	// An emptied live nonce is drift, so the recorded one is rendered back.
+	if nonce := live.Spec.Federation.SecretNonce; nonce != "" {
+		render.FederationNonce = nonce
+	}
+	server := buildUnleashCRD(c, &render)
+	stampManagedMetadata(&server, cfg)
+	return server
+}
+
+func buildUnleashCRD(c *config.Config, cfg *unleash.Config) unleashv1.Unleash {
+	cloudSqlProto := corev1.ProtocolTCP
+	cloudSqlPort := intstr.FromInt(3307)
+	grpcProto := corev1.ProtocolTCP
+	grpcPort := intstr.FromInt(3001)
+
 	federationNonce := cfg.FederationNonce
 
 	const (
 		UnleashCustomImageRepo = "europe-north1-docker.pkg.dev/nais-io/nais/images/"
 		UnleashCustomImageName = "unleash-v4"
-		UnleashRequestCPU      = "100m"
-		UnleashRequestMemory   = "128Mi"
-		UnleashLimitMemory     = "256Mi"
 		SqlProxyRequestCPU     = "10m"
 		SqlProxyRequestMemory  = "100Mi"
 		SqlProxyLimitMemory    = "100Mi"
@@ -845,15 +928,7 @@ func BuildUnleashCRD(c *config.Config, cfg *unleash.Config) unleashv1.Unleash {
 				},
 			}},
 			ExistingServiceAccountName: c.Unleash.InstanceServiceaccount,
-			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse(UnleashRequestCPU),
-					corev1.ResourceMemory: resource.MustParse(UnleashRequestMemory),
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceMemory: resource.MustParse(UnleashLimitMemory),
-				},
-			},
+			Resources:                  unleash.ProfileResources(cfg.ResourceProfile),
 		},
 	}
 
