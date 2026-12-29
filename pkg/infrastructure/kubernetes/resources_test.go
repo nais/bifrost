@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func tunedInstance(t *testing.T) (*unleashv1.Unleash, *unleash.Config) {
@@ -221,7 +222,7 @@ func TestIntentProfileCompatibilityAndBytes(t *testing.T) {
 		ApplyManagedMetadata(live, &rendered)
 		assert.Equal(t, raw, live.Annotations[AnnotationDesiredState])
 	}
-	for _, raw := range []string{`null`, `{`, `{"schemaVersion":null}`, `{"schemaVersion":99}`, `{"schemaVersion":2,"ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":""}`, `{"schemaVersion":2,"ResourceProfile":"huge"}`, `{"schemaVersion":1,"ResourceProfile":"small"}`, `{"schemaVersion":2,"resourceprofile":"small"}`, `{"SchemaVersion":2}`, `{"schemaVersion":2,"unknown":true}`} {
+	for _, raw := range []string{`null`, `{`, `{"schemaVersion":null}`, `{"schemaVersion":99}`, `{"schemaVersion":2,"ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":"medium","ResourceProfile":null}`, `{"schemaVersion":2,"ResourceProfile":""}`, `{"schemaVersion":2,"ResourceProfile":"huge"}`, `{"schemaVersion":1,"ResourceProfile":"small"}`, `{"schemaVersion":2,"resourceprofile":"small"}`, `{"SchemaVersion":2}`, `{"schemaVersion":2,"unknown":true}`} {
 		_, err := UnmarshalIntent(raw)
 		require.Error(t, err, raw)
 	}
@@ -340,4 +341,31 @@ func TestUpdateRepairsOutOfRangeLiveValuesWithoutRecordedIntent(t *testing.T) {
 			assert.Equal(t, want.Annotations[AnnotationDesiredState], after.Annotations[AnnotationDesiredState])
 		})
 	}
+}
+
+func TestProfileOnlyUpdateKeepsZeroValuesTheCRDDefaults(t *testing.T) {
+	ctx := context.Background()
+	live, cfg := tunedInstance(t)
+	live.Spec.Size = 0
+	live.Spec.Prometheus.Enabled = false
+	c := fake.NewClientBuilder().WithScheme(repoTestScheme(t)).WithObjects(live).WithInterceptorFuncs(interceptor.Funcs{
+		// The fake client has no CRD defaulting: a full update omits these zero
+		// values, and the API server fills in 1 and true.
+		Update: func(ctx context.Context, c ctrl.WithWatch, obj ctrl.Object, opts ...ctrl.UpdateOption) error {
+			crd := obj.(*unleashv1.Unleash)
+			crd.Spec.Size = max(crd.Spec.Size, 1)
+			crd.Spec.Prometheus.Enabled = true
+			return c.Update(ctx, crd, opts...)
+		},
+	}).Build()
+	settings := repoTestConfig()
+	settings.Unleash.ResourceProfilesEnabled = true
+	repo := NewUnleashRepository(c, settings, logrus.New())
+	cfg.ResourceProfile = "medium"
+	require.NoError(t, repo.Update(ctx, cfg, unleash.UpdateOptions{ProfileOnly: true}))
+	after, err := repo.GetCRD(ctx, live.Name)
+	require.NoError(t, err)
+	assert.True(t, unleash.ResourcesMatchProfile(after.Spec.Resources, "medium"))
+	assert.Zero(t, after.Spec.Size)
+	assert.False(t, after.Spec.Prometheus.Enabled)
 }

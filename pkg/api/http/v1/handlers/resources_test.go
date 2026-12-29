@@ -182,22 +182,36 @@ func TestProfileSelectionRequiresIntentAndPreservesLegacyNonceThroughReconcile(t
 			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: live.Namespace}, Data: map[string][]byte{"password": []byte("unchanged-test-value")}}
 			concurrent := make(chan *unleashv1.Unleash, 1)
 			var updateAttempts atomic.Int32
-			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&live, secret).
-				WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, c kubeclient.WithWatch, obj kubeclient.Object, opts ...kubeclient.UpdateOption) error {
-					attempt := updateAttempts.Add(1)
-					if tc.conflict && attempt == 1 {
-						winner := &unleashv1.Unleash{}
-						if err := c.Get(ctx, kubeclient.ObjectKeyFromObject(obj), winner); err != nil {
-							return err
-						}
-						winner.Annotations["test/concurrent-writer"] = "retained"
-						if err := c.Update(ctx, winner); err != nil {
-							return err
-						}
-						concurrent <- winner.DeepCopy()
+			beforeWrite := func(ctx context.Context, c kubeclient.WithWatch, obj kubeclient.Object) error {
+				attempt := updateAttempts.Add(1)
+				if tc.conflict && attempt == 1 {
+					winner := &unleashv1.Unleash{}
+					if err := c.Get(ctx, kubeclient.ObjectKeyFromObject(obj), winner); err != nil {
+						return err
 					}
-					return c.Update(ctx, obj, opts...)
-				}}).Build()
+					winner.Annotations["test/concurrent-writer"] = "retained"
+					if err := c.Update(ctx, winner); err != nil {
+						return err
+					}
+					concurrent <- winner.DeepCopy()
+				}
+				return nil
+			}
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&live, secret).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, c kubeclient.WithWatch, obj kubeclient.Object, opts ...kubeclient.UpdateOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+					Patch: func(ctx context.Context, c kubeclient.WithWatch, obj kubeclient.Object, patch kubeclient.Patch, opts ...kubeclient.PatchOption) error {
+						if err := beforeWrite(ctx, c, obj); err != nil {
+							return err
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
 			logger := logrus.New()
 			repo := kubernetes.NewUnleashRepository(client, settings, logger)
 			before, err := repo.GetCRD(ctx, live.Name)

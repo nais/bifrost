@@ -95,8 +95,9 @@ func UnmarshalIntent(s string) (*unleash.Config, error) {
 			return nil, fmt.Errorf("noncanonical desired-state field %q", key)
 		}
 	}
-	if _, present := fields["ResourceProfile"]; present {
-		if version != 2 || !unleash.ValidResourceProfile(envelope.ResourceProfile) {
+	if raw, present := fields["ResourceProfile"]; present {
+		// Decoding null keeps the value of an earlier duplicate key.
+		if version != 2 || string(raw) == "null" || !unleash.ValidResourceProfile(envelope.ResourceProfile) {
 			return nil, fmt.Errorf("invalid resource profile in desired-state schema %d", version)
 		}
 	}

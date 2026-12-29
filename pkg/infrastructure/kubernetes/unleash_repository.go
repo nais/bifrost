@@ -291,7 +291,16 @@ func (r *UnleashRepository) Update(ctx context.Context, cfg *unleash.Config, opt
 	}
 
 	// Update CRD
-	if err := r.kubeClient.Update(ctx, &unleashNew); err != nil {
+	if opts.ProfileOnly {
+		// A full update omits live zero values such as size 0, and the CRD
+		// defaults then replace them. A patch sends only what changed.
+		base := unleashOld.DeepCopy()
+		base.ResourceVersion = unleashNew.ResourceVersion
+		err = r.kubeClient.Patch(ctx, &unleashNew, ctrl.MergeFromWithOptions(base, ctrl.MergeFromWithOptimisticLock{}))
+	} else {
+		err = r.kubeClient.Update(ctx, &unleashNew)
+	}
+	if err != nil {
 		r.logger.WithContext(ctx).WithError(err).WithField("instance", cfg.Name).Error("Failed to update Unleash CRD")
 		return fmt.Errorf("failed to update unleash instance: %w", err)
 	}
